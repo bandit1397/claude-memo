@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>현장 메모 - 휴대폰 연결</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<style>
+  body { margin: 0; font: 16px/1.6 "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif; background: #f6f5f2; color: #1d2321; }
+  main { max-width: 640px; margin: 0 auto; padding: 32px 20px 60px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .card { background: #fff; border-radius: 18px; padding: 24px; margin-top: 18px; box-shadow: 0 4px 16px rgba(0,0,0,.06); }
+  .qr { width: 260px; margin: 0 auto; }
+  .qr svg { width: 100%; height: auto; }
+  .addr { font: 18px Consolas, monospace; text-align: center; background: #e3f0ec; color: #1f6f5c; border-radius: 10px; padding: 10px; word-break: break-all; font-weight: 700; }
+  .ok { color: #1f6f5c; font-weight: 700; }
+  .warn { color: #b4501c; font-weight: 700; }
+  ol { padding-left: 22px; } li { margin: 6px 0; }
+  code { background: #eee; padding: 1px 6px; border-radius: 5px; }
+  a.btn { display: inline-block; margin-top: 10px; background: #1f6f5c; color: #fff; padding: 12px 20px; border-radius: 12px; text-decoration: none; font-weight: 700; }
+  .muted { color: #6b726f; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>📱 휴대폰 연결</h1>
+  <p class="muted">이 화면은 PC에서만 보입니다. 휴대폰 카메라로 QR을 찍으세요.</p>
+  <div class="card" id="box">불러오는 중…</div>
+  <div class="card">
+    <b>휴대폰 홈 화면에 아이콘 만들기</b>
+    <ol>
+      <li>휴대폰 <b>크롬</b>에서 위 주소로 접속 → 비밀번호 입력</li>
+      <li>오른쪽 위 <b>⋮</b> 메뉴 → <b>홈 화면에 추가</b> (또는 <b>앱 설치</b>)</li>
+      <li>이제 홈 화면의 <b>현장메모</b> 아이콘만 누르면 바로 열립니다</li>
+    </ol>
+  </div>
+  <a class="btn" href="/">PC에서 메모장 열기 →</a>
+</main>
+<script>
+fetch('/api/addresses', { credentials: 'same-origin' }).then(r => r.json()).then(a => {
+  const ts = a.tailscale || {};
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  if (a.error) { document.getElementById('box').textContent = a.error; return; }
+  let status;
+  if (ts.https) status = '<p class="ok">✅ Tailscale HTTPS 연결됨 — 집 밖(LTE·5G)에서도 이 주소로 접속됩니다.</p>';
+  else if (ts.running) status = '<p class="warn">⚠ Tailscale은 연결됐지만 HTTPS 주소가 없습니다.<br>PC에서 <code>3_Tailscale_HTTPS설정.bat</code>을 한 번 실행하세요. (복사·공유·오프라인 기능에 필요)</p>';
+  else if (ts.installed) status = '<p class="warn">⚠ Tailscale이 설치되어 있지만 로그인되지 않았습니다. 작업표시줄의 Tailscale 아이콘에서 로그인하세요.</p>';
+  else status = '<p class="warn">⚠ Tailscale이 없어 같은 Wi-Fi에서만 접속됩니다. 밖에서 쓰려면 README의 Tailscale 설치 안내를 따르세요.</p>';
+  document.getElementById('box').innerHTML =
+    `<div class="qr">${a.qr}</div><div class="addr">${esc(a.best)}</div>${status}` +
+    (a.lan.length ? `<p class="muted">같은 Wi-Fi 주소: ${a.lan.map(esc).join(', ')}</p>` : '');
+}).catch(() => { document.getElementById('box').textContent = '주소를 불러오지 못했습니다.'; });
+</script>
+</body>
+</html>

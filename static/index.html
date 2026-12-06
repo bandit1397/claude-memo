@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f6f5c">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>현장 메모</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<link rel="stylesheet" href="/static/style.css">
+<script>
+  // 깜빡임 방지: 저장된 테마를 먼저 적용
+  (function(){var t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t;})();
+</script>
+</head>
+<body>
+
+<!-- 로그인 -->
+<section id="login" class="login" hidden>
+  <form id="loginForm" class="login-card" autocomplete="off">
+    <img src="/static/icon.svg" alt="" class="login-logo">
+    <h1>현장 메모</h1>
+    <p id="loginMsg" class="muted">비밀번호를 입력하세요</p>
+    <input id="pin" type="password" inputmode="numeric" placeholder="비밀번호" autocomplete="current-password" required>
+    <input id="pin2" type="password" inputmode="numeric" placeholder="비밀번호 확인" hidden>
+    <label class="check"><input id="pinText" type="checkbox"> 숫자·문자 키보드로 입력</label>
+    <button class="btn primary big" type="submit" id="loginBtn">들어가기</button>
+    <p id="loginErr" class="err" role="alert"></p>
+  </form>
+</section>
+
+<!-- 메인 -->
+<div id="app" class="app" hidden>
+  <aside class="side">
+    <header class="topbar">
+      <h1 class="brand" id="brand">현장 메모</h1>
+      <span id="netBadge" class="badge" hidden>오프라인 · 보기 전용</span>
+      <button class="icon-btn" id="menuBtn" aria-label="메뉴">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+    </header>
+    <div class="search">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+      <input id="q" type="search" placeholder="제목 · 내용 · PDF 검색" enterkeyhint="search">
+    </div>
+    <nav id="cats" class="chips"></nav>
+    <div id="trashBar" class="trash-bar" hidden>
+      <span>휴지통 (30일 후 자동 삭제)</span>
+      <button class="btn small" id="emptyTrash">비우기</button>
+      <button class="btn small" id="leaveTrash">닫기</button>
+    </div>
+    <ul id="list" class="list"></ul>
+    <p id="empty" class="empty" hidden></p>
+    <button id="fab" class="fab" aria-label="새 메모">
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>새 메모</span>
+    </button>
+  </aside>
+
+  <main id="editor" class="editor" hidden>
+    <header class="topbar ed-top">
+      <button class="icon-btn" id="backBtn" aria-label="목록으로">
+        <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <span id="saveState" class="save-state"></span>
+      <button class="icon-btn" id="pinBtn" aria-label="상단 고정" title="상단 고정">
+        <svg viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg>
+      </button>
+      <button class="icon-btn" id="offBtn" aria-label="휴대폰에 보관" title="휴대폰에 보관(오프라인)">
+        <svg viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M5 20h14"/></svg>
+      </button>
+    </header>
+    <div class="ed-body">
+      <select id="edCat" class="ed-cat" aria-label="카테고리"></select>
+      <input id="edTitle" class="ed-title" placeholder="제목" maxlength="500">
+      <textarea id="edContent" class="ed-content" placeholder="내용을 입력하세요"></textarea>
+      <div id="atts" class="atts"></div>
+      <div class="att-actions">
+        <label class="btn"><input type="file" id="fileIn" multiple hidden>📎 파일·PDF 첨부</label>
+        <label class="btn"><input type="file" id="camIn" accept="image/*" capture="environment" hidden>📷 사진 촬영</label>
+      </div>
+      <p id="edMeta" class="meta"></p>
+    </div>
+    <footer class="ed-actions">
+      <button class="act" id="copyBtn"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>복사</button>
+      <button class="act" id="shareBtn"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.4M8.2 13.2l7.6 4.4"/></svg>공유</button>
+      <button class="act" id="txtBtn"><svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>TXT</button>
+      <button class="act danger" id="delBtn"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>삭제</button>
+    </footer>
+  </main>
+  <div id="placeholder" class="placeholder">메모를 선택하거나 새로 작성하세요</div>
+</div>
+
+<!-- 메뉴 -->
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet-panel">
+    <button class="sheet-item" data-act="theme">🌓 화면 밝기 (라이트/다크)</button>
+    <button class="sheet-item" data-act="cats">🗂️ 카테고리 관리</button>
+    <button class="sheet-item" data-act="trash">🗑️ 휴지통</button>
+    <button class="sheet-item" data-act="backup">💾 전체 백업 받기 (ZIP)</button>
+    <button class="sheet-item" data-act="restore">♻️ 백업에서 복원</button>
+    <button class="sheet-item" data-act="connect">📱 휴대폰 연결 (QR)</button>
+    <button class="sheet-item" data-act="pin">🔑 비밀번호 변경</button>
+    <button class="sheet-item" data-act="refresh">🔄 새로고침</button>
+    <button class="sheet-item danger" data-act="logout">🚪 로그아웃 (휴대폰 보관 자료 삭제)</button>
+    <button class="sheet-item cancel" data-act="close">닫기</button>
+  </div>
+</div>
+<input type="file" id="restoreIn" accept=".zip,application/zip" hidden>
+
+<!-- 첨부 보기 -->
+<div id="viewer" class="viewer" hidden>
+  <header class="viewer-top">
+    <button class="icon-btn light" id="vClose" aria-label="닫기"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <span id="vName" class="v-name"></span>
+    <button class="icon-btn light" id="vOut" aria-label="축소"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+    <button class="icon-btn light" id="vIn" aria-label="확대"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    <button class="icon-btn light" id="vShare" aria-label="파일 공유"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.4M8.2 13.2l7.6 4.4"/></svg></button>
+    <a class="icon-btn light" id="vDown" aria-label="내려받기"><svg viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M5 20h14"/></svg></a>
+  </header>
+  <div id="vBody" class="viewer-body"></div>
+</div>
+
+<!-- 대화상자 -->
+<dialog id="dlg" class="dlg">
+  <form method="dialog" id="dlgForm">
+    <h2 id="dlgTitle"></h2>
+    <div id="dlgBody"></div>
+    <div id="dlgBtns" class="dlg-btns"></div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
