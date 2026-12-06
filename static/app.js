@@ -288,8 +288,9 @@ const edTitle = $('#edTitle'), edContent = $('#edContent'), edCat = $('#edCat');
 
 function openEditor(m) {
   if (!history.state || !history.state.ed) history.pushState({ ed: 1 }, '');
+  $('#editor').hidden = false; $('#placeholder').hidden = true; // 먼저 보이게 해야 높이 계산이 맞음
   fillEditor(m);
-  $('#editor').hidden = false; $('#placeholder').hidden = true;
+  $('#editor .ed-body').scrollTop = 0;
   renderList();
   if (!m.id && window.innerWidth >= 900) edTitle.focus();
 }
@@ -344,6 +345,7 @@ function renderMeta() {
 function setState(t) { $('#saveState').textContent = t; }
 
 function autoGrow() {
+  if ($('#editor').hidden) return;
   edContent.style.height = 'auto';
   edContent.style.height = Math.max(edContent.scrollHeight, window.innerHeight * 0.4) + 'px';
 }
@@ -648,6 +650,7 @@ function closeViewer() {
   $('#viewer').hidden = true;
 }
 window.addEventListener('resize', () => {
+  autoGrow();
   if ($('#viewer').hidden) return;
   if (viewer.pdf) layoutPdf(); else fitImage();
 });

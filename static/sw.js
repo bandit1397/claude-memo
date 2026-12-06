@@ -1,5 +1,5 @@
 /* 오프라인 지원: 화면 파일, 마지막 메모 목록, 열어본 첨부파일을 휴대폰에 보관 */
-const VER = 'v1';
+const VER = 'v2';
 const SHELL = 'memo-shell-' + VER;
 const SHELL_FILES = [
   '/', '/static/style.css', '/static/app.js', '/static/icon.svg', '/static/icon-192.png', '/manifest.webmanifest',
@@ -43,16 +43,22 @@ async function cacheFirst(req, cacheName) {
   return res;
 }
 
-async function staleWhileRevalidate(req) {
+// 화면 파일: PC에 연결되면 최신 파일(3초 안에), 안 되면 휴대폰에 보관된 파일
+async function shellFirst(req) {
   const cache = await caches.open(SHELL);
   const key = req.mode === 'navigate' ? '/' : req;
-  const hit = await cache.match(key, { ignoreSearch: req.mode === 'navigate' });
   const net = fetch(req).then((res) => {
     if (res.status === 200 && res.type === 'basic') cache.put(key, res.clone());
     return res;
   });
-  if (hit) { net.catch(() => {}); return hit; }
-  return net;
+  const timeout = new Promise((r) => setTimeout(r, 3000, null));
+  try {
+    const res = await Promise.race([net, timeout]);
+    if (res) return res;
+  } catch (_) {}
+  net.catch(() => {});
+  const hit = await cache.match(key, { ignoreSearch: req.mode === 'navigate' });
+  return hit || net;
 }
 
 self.addEventListener('fetch', (e) => {
@@ -69,5 +75,5 @@ self.addEventListener('fetch', (e) => {
   }
   if (p === '/connect') return;
   if (req.mode === 'navigate' && p !== '/') return;
-  e.respondWith(staleWhileRevalidate(req));
+  e.respondWith(shellFirst(req));
 });
