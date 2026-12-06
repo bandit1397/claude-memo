@@ -37,7 +37,7 @@ def port():
 
 
 def ask(q, default=True):
-    s = input(f"{q} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    s = input(f"{q} [{'Y/n' if default else 'y/N'}] ").strip().lstrip("﻿").strip().lower()
     return default if not s else s in ("y", "yes", "ㅛ", "예", "네")
 
 
