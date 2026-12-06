@@ -44,7 +44,8 @@ CONFIG = os.path.join(DATA, "config.json")
 DEFAULT_CONFIG = {"port": 5000, "lan_access": True, "auto_backup_keep": 7}
 DEFAULT_CATEGORIES = ["업무", "현장", "개인"]
 STORED_RE = re.compile(r"^[0-9a-f]{32}(\.[A-Za-z0-9]{1,10})?$")
-INLINE_MIME = ("application/pdf", "image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/heif")
+INLINE_MIME = ("application/pdf", "image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/heif",
+               "audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-m4a", "audio/aac")
 
 for d in (DATA, FILES, BACKUPS):
     os.makedirs(d, exist_ok=True)

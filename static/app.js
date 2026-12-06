@@ -235,7 +235,8 @@ function renderList() {
   ul.innerHTML = list.map((m) => {
     const pdfs = m.attachments.filter((a) => a.mime === 'application/pdf').length;
     const imgs = m.attachments.filter((a) => a.mime.startsWith('image/')).length;
-    const etc = m.attachments.length - pdfs - imgs;
+    const auds = m.attachments.filter((a) => a.mime.startsWith('audio/')).length;
+    const etc = m.attachments.length - pdfs - imgs - auds;
     return `<li class="item ${S.cur && S.cur.id === m.id ? 'active' : ''}" data-id="${m.id}">
       <div class="item-top">
         ${m.pinned ? '<span class="star"><svg viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg></span>' : ''}
@@ -246,7 +247,7 @@ function renderList() {
       <div class="item-foot">
         ${m.category ? `<span class="tag">${esc(m.category)}</span>` : ''}
         <span>${fmtDate(S.trash ? m.deleted_at : m.updated_at)}</span>
-        ${pdfs ? `<span>📄 PDF ${pdfs}</span>` : ''}${imgs ? `<span>🖼️ ${imgs}</span>` : ''}${etc ? `<span>📎 ${etc}</span>` : ''}
+        ${pdfs ? `<span>📄 PDF ${pdfs}</span>` : ''}${imgs ? `<span>🖼️ ${imgs}</span>` : ''}${auds ? `<span>🎙️ ${auds}</span>` : ''}${etc ? `<span>📎 ${etc}</span>` : ''}
       </div>
       ${S.trash ? `<div class="trash-actions"><button class="btn small" data-restore="${m.id}">복원</button><button class="btn small danger" data-purge="${m.id}">영구 삭제</button></div>` : ''}
     </li>`;
@@ -333,7 +334,7 @@ function applyReadonly() {
   edTitle.readOnly = edContent.readOnly = ro;
   edCat.disabled = ro;
   for (const id of ['#pinBtn', '#offBtn', '#delBtn']) $(id).disabled = ro;
-  document.querySelectorAll('.att-actions label').forEach((l) => (l.style.display = ro ? 'none' : ''));
+  document.querySelectorAll('.att-actions .btn').forEach((l) => (l.style.display = ro ? 'none' : ''));
   document.querySelectorAll('.att-del').forEach((b) => (b.hidden = ro));
 }
 
@@ -444,6 +445,7 @@ async function conflict(mine, theirs) {
 /* ------------------------------------------------------------ 첨부파일 */
 function attIcon(a) {
   if (a.mime.startsWith('image/')) return `<img class="att-thumb" src="${a.url}" alt="" loading="lazy">`;
+  if (a.mime.startsWith('audio/')) return '<span class="att-thumb" style="font-size:22px">🎙️</span>';
   const ext = (a.filename.split('.').pop() || '').slice(0, 4).toUpperCase();
   return `<span class="att-thumb">${a.mime === 'application/pdf' ? 'PDF' : esc(ext || '파일')}</span>`;
 }
@@ -540,15 +542,32 @@ async function openViewer(att) {
   const dl = $('#vDown'); dl.href = att.url; dl.download = att.filename;
   const body = $('#vBody');
   body.innerHTML = '<p class="viewer-msg">불러오는 중…</p>';
-  const isImg = att.mime.startsWith('image/'), isPdf = att.mime === 'application/pdf';
+  const isImg = att.mime.startsWith('image/'), isPdf = att.mime === 'application/pdf', isAud = att.mime.startsWith('audio/');
   $('#vIn').hidden = $('#vOut').hidden = !(isImg || isPdf);
   if (isImg) {
     body.innerHTML = `<img class="full" src="${att.url}" alt="">`;
     fitImage();
   } else if (isPdf) {
     renderPdf(att);
+  } else if (isAud) {
+    playAudio(att);
   } else {
     body.innerHTML = `<p class="viewer-msg">이 파일은 미리보기를 지원하지 않습니다.<br>오른쪽 위 ⬇ 버튼으로 내려받아 여세요.</p>`;
+  }
+}
+
+async function playAudio(att) {
+  const token = viewer.token;
+  try {
+    // 휴대폰 보관(오프라인) 파일도 재생되도록 파일 전체를 받아서 재생
+    const res = await fetch(att.url, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('파일을 불러오지 못했습니다');
+    const url = URL.createObjectURL(await res.blob());
+    if (token !== viewer.token) return URL.revokeObjectURL(url);
+    viewer.objUrl = url;
+    $('#vBody').innerHTML = `<audio controls autoplay src="${url}"></audio><p class="viewer-msg">${esc(att.filename)} · ${fmtSize(att.size)}</p>`;
+  } catch (e) {
+    if (token === viewer.token) $('#vBody').innerHTML = `<p class="viewer-msg">재생할 수 없습니다: ${esc(e.message)}</p>`;
   }
 }
 
@@ -646,6 +665,7 @@ function closeViewer() {
   viewer.token++;
   if (viewer.obs) viewer.obs.disconnect();
   if (viewer.pdf) { viewer.pdf.destroy(); viewer.pdf = null; }
+  if (viewer.objUrl) { URL.revokeObjectURL(viewer.objUrl); viewer.objUrl = null; }
   $('#vBody').innerHTML = '';
   $('#viewer').hidden = true;
 }
@@ -654,6 +674,137 @@ window.addEventListener('resize', () => {
   if ($('#viewer').hidden) return;
   if (viewer.pdf) layoutPdf(); else fitImage();
 });
+
+/* ------------------------------------------------------------ 음성 입력 (받아쓰기) */
+const Voice = { mode: null, rec: null, active: false, finalText: '', interim: '', pos: 0, timer: null, start: 0,
+  media: null, chunks: [], stream: null };
+
+function voicePanel(mode) {
+  Voice.mode = mode;
+  $('#voice').hidden = false;
+  $('#voice').classList.remove('idle');
+  $('#voiceText').innerHTML = '';
+  $('#voiceTime').textContent = '';
+  $('#voiceTitle').textContent = mode === 'dict' ? '말씀하세요…' : '녹음 중';
+  $('#voiceDone').textContent = mode === 'dict' ? '완료 (메모에 넣기)' : '중지하고 첨부';
+  $('#voiceHint').textContent = mode === 'dict'
+    ? '말을 멈추면 자동으로 이어서 듣습니다. 끝나면 [완료]를 누르세요.'
+    : '녹음 파일은 내 PC에만 저장됩니다. 화면을 끄면 녹음이 멈출 수 있습니다.';
+  Voice.start = Date.now();
+  clearInterval(Voice.timer);
+  Voice.timer = setInterval(() => {
+    const t = Math.floor((Date.now() - Voice.start) / 1000);
+    $('#voiceTime').textContent = `${pad(Math.floor(t / 60))}:${pad(t % 60)}`;
+  }, 500);
+}
+function voiceClose() {
+  clearInterval(Voice.timer);
+  $('#voice').hidden = true;
+  Voice.mode = null;
+}
+function renderDict() {
+  $('#voiceText').innerHTML = esc(Voice.finalText) + (Voice.interim ? `<span class="interim">${esc(Voice.interim)}</span>` : '');
+  $('#voiceText').scrollTop = 1e6;
+}
+
+function startDictation() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return toast('이 브라우저는 음성 입력을 지원하지 않습니다. 키보드의 🎤 마이크 버튼을 사용하세요', 4000);
+  if (!S.cur || !S.online) return;
+  Voice.pos = document.activeElement === edContent ? edContent.selectionStart : edContent.value.length;
+  Voice.finalText = ''; Voice.interim = ''; Voice.active = true;
+  voicePanel('dict');
+  const rec = new SR();
+  rec.lang = 'ko-KR';
+  rec.interimResults = true;
+  rec.continuous = false; // 안드로이드에서 중복 입력 방지: 한 문장씩 듣고 자동 재시작
+  rec.onresult = (e) => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) Voice.finalText += (Voice.finalText && !/\s$/.test(Voice.finalText) ? ' ' : '') + r[0].transcript.trim();
+      else interim += r[0].transcript;
+    }
+    Voice.interim = interim;
+    renderDict();
+  };
+  rec.onerror = (e) => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      Voice.active = false;
+      toast('마이크 권한이 필요합니다. 크롬 주소창 왼쪽 아이콘 → 권한 → 마이크 허용', 4500);
+      voiceClose();
+    } else if (e.error === 'network') {
+      Voice.active = false;
+      $('#voiceTitle').textContent = '인터넷 연결이 필요합니다';
+      $('#voice').classList.add('idle');
+    }
+  };
+  rec.onend = () => {
+    if (Voice.interim) { Voice.finalText += (Voice.finalText ? ' ' : '') + Voice.interim.trim(); Voice.interim = ''; renderDict(); }
+    if (Voice.active) { try { rec.start(); } catch (_) {} }
+  };
+  Voice.rec = rec;
+  try { rec.start(); } catch (e) { toast('음성 입력을 시작하지 못했습니다'); voiceClose(); }
+}
+
+function finishDictation(insert) {
+  Voice.active = false;
+  try { Voice.rec && Voice.rec.stop(); } catch (_) {}
+  const text = (Voice.finalText + (Voice.interim ? ' ' + Voice.interim : '')).trim();
+  voiceClose();
+  if (!insert || !text || !S.cur) return;
+  const v = edContent.value, p = Math.min(Voice.pos, v.length);
+  const before = v.slice(0, p), after = v.slice(p);
+  const sepB = before && !/\s$/.test(before) ? (before.endsWith('\n') ? '' : '\n') : '';
+  const sepA = after && !/^\s/.test(after) ? ' ' : '';
+  edContent.value = before + sepB + text + sepA + after;
+  S.cur.content = edContent.value;
+  const caret = (before + sepB + text).length;
+  autoGrow(); markDirty();
+  edContent.setSelectionRange(caret, caret);
+  toast('음성 내용을 넣었습니다');
+}
+
+/* ------------------------------------------------------------ 녹음 첨부 */
+async function startRecording() {
+  if (!S.cur || !S.online) return;
+  if (!navigator.mediaDevices || !window.MediaRecorder) return toast('이 브라우저는 녹음을 지원하지 않습니다 (HTTPS 주소로 접속하세요)', 4000);
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) { return toast('마이크 권한이 필요합니다. 크롬 주소창 왼쪽 아이콘 → 권한 → 마이크 허용', 4500); }
+  const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  const media = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+  Voice.stream = stream; Voice.media = media; Voice.chunks = []; Voice.keep = false;
+  media.ondataavailable = (e) => e.data && e.data.size && Voice.chunks.push(e.data);
+  media.onstop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    if (!Voice.keep) return;
+    if (!Voice.chunks.length) return toast('녹음된 내용이 없습니다. 마이크를 확인하세요', 3500);
+    const mt = (media.mimeType || type || 'audio/webm').split(';')[0];
+    const ext = mt.includes('mp4') ? 'm4a' : mt.includes('ogg') ? 'ogg' : 'webm';
+    const d = new Date();
+    const name = `녹음_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`;
+    addFiles([new File(Voice.chunks, name, { type: mt })]);
+  };
+  media.start(1000);
+  voicePanel('rec');
+  $('#voiceText').textContent = '🎙️ 녹음하고 있습니다…';
+}
+
+function finishRecording(keep) {
+  Voice.keep = keep;
+  try { if (Voice.media && Voice.media.state !== 'inactive') Voice.media.stop(); } catch (_) {}
+  voiceClose();
+}
+
+$('#dictBtn').onclick = startDictation;
+$('#recBtn').onclick = startRecording;
+$('#voiceDone').onclick = () => (Voice.mode === 'dict' ? finishDictation(true) : finishRecording(true));
+$('#voiceCancel').onclick = async () => {
+  if (Voice.mode === 'rec' && (Date.now() - Voice.start) > 5000 &&
+      !(await confirmBox('녹음 취소', '녹음한 내용을 버릴까요?', '버리기', true))) return;
+  Voice.mode === 'dict' ? finishDictation(false) : finishRecording(false);
+};
 
 /* ------------------------------------------------------------ 복사·공유·TXT·삭제 */
 const memoText = () => [S.cur.title, S.cur.content].filter(Boolean).join('\n\n');

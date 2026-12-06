@@ -80,6 +80,8 @@
       <div class="att-actions">
         <label class="btn"><input type="file" id="fileIn" multiple hidden>📎 파일·PDF 첨부</label>
         <label class="btn"><input type="file" id="camIn" accept="image/*" capture="environment" hidden>📷 사진 촬영</label>
+        <button type="button" class="btn" id="dictBtn">🎤 음성 입력</button>
+        <button type="button" class="btn" id="recBtn">🎙️ 녹음</button>
       </div>
       <p id="edMeta" class="meta"></p>
     </div>
@@ -109,6 +111,23 @@
   </div>
 </div>
 <input type="file" id="restoreIn" accept=".zip,application/zip" hidden>
+
+<!-- 음성 입력 / 녹음 -->
+<div id="voice" class="voice" hidden>
+  <div class="voice-panel">
+    <div class="voice-head">
+      <span class="voice-dot"></span>
+      <b id="voiceTitle">말씀하세요</b>
+      <span id="voiceTime" class="voice-time"></span>
+    </div>
+    <p id="voiceText" class="voice-text"></p>
+    <p id="voiceHint" class="voice-hint"></p>
+    <div class="voice-btns">
+      <button type="button" class="btn" id="voiceCancel">취소</button>
+      <button type="button" class="btn primary" id="voiceDone">완료</button>
+    </div>
+  </div>
+</div>
 
 <!-- 첨부 보기 -->
 <div id="viewer" class="viewer" hidden>
