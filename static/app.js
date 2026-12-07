@@ -6,10 +6,10 @@ const S = {
   memos: [], cats: [], rev: null,
   cat: '__all', q: '', hits: new Set(),
   cur: null, dirty: false, saving: false, again: false, conflict: false,
-  online: true, trash: false, trashMemos: [], loggedIn: false,
+  online: true, trash: false, trashMemos: [], loggedIn: false, pendingKeys: new Set(),
 };
 const PDFJS = '/static/vendor/pdfjs/';
-const APP_VER = 'v8'; // sw.js의 VER와 같이 올릴 것
+const APP_VER = 'v9'; // sw.js의 VER와 같이 올릴 것
 
 /* ------------------------------------------------------------ 공통 */
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -78,9 +78,8 @@ function setOnline(v) {
   if (S.online === v) return;
   S.online = v;
   $('#netBadge').hidden = v;
-  $('#fab').disabled = !v;
   if (S.cur) applyReadonly();
-  if (v && S.loggedIn) loadMemos().catch(() => {});
+  if (v && S.loggedIn) loadMemos().then(syncPending).catch(() => {});
 }
 
 /* ------------------------------------------------------------ 대화상자 */
@@ -161,14 +160,16 @@ async function enterApp() {
   S.loggedIn = true;
   $('#login').hidden = true; $('#app').hidden = false;
   await loadMemos();
+  syncPending();
 }
 
 /* ------------------------------------------------------------ 목록 */
 async function loadMemos() {
   const d = await api('/api/memos');
   S.memos = d.memos; S.cats = d.categories; S.rev = d.rev; S.encrypted = !!d.encrypted;
-  if (S.cur && S.cur.id && !S.dirty && !S.saving && !S.conflict) {
-    const m = S.memos.find((x) => x.id === S.cur.id);
+  await applyPending();
+  if (S.cur && S.cur.id && !S.dirty && !S.saving && !S.conflict && !syncing && !S.pendingKeys.has(String(S.cur.id))) {
+    const m = S.memos.find((x) => String(x.id) === String(S.cur.id));
     if (!m) { toast('다른 기기에서 삭제된 메모입니다'); closeEditor(true); }
     else if (m.version !== S.cur.version) { fillEditor(m); toast('다른 기기에서 수정된 내용을 불러왔습니다'); }
   }
@@ -252,6 +253,7 @@ function renderList() {
       <div class="item-foot">
         ${m.category ? `<span class="tag">${esc(m.category)}</span>` : ''}
         <span>${fmtDate(S.trash ? m.deleted_at : m.updated_at)}</span>
+        ${m.pending ? '<span class="pend-tag">⏳ 전송 대기</span>' : ''}
         ${pdfs ? `<span>📄 PDF ${pdfs}</span>` : ''}${imgs ? `<span>🖼️ ${imgs}</span>` : ''}${auds ? `<span>🎙️ ${auds}</span>` : ''}${etc ? `<span>📎 ${etc}</span>` : ''}
       </div>
       ${S.trash ? `<div class="trash-actions"><button class="btn small" data-restore="${m.id}">복원</button><button class="btn small danger" data-purge="${m.id}">영구 삭제</button></div>` : ''}
@@ -269,7 +271,7 @@ $('#list').onclick = async (e) => {
   if (p) return purgeMemo(+p.dataset.purge);
   const li = e.target.closest('.item');
   if (!li || S.trash) return;
-  const m = S.memos.find((x) => x.id === +li.dataset.id);
+  const m = S.memos.find((x) => String(x.id) === li.dataset.id);
   if (m) { await flushSave(); openEditor(m); }
 };
 
@@ -310,11 +312,10 @@ function fillEditor(m) {
   $('#pinBtn').classList.toggle('on', !!m.pinned);
   $('#offBtn').classList.toggle('on', !!m.offline);
   renderAtts(); renderMeta(); autoGrow(); applyReadonly();
-  setState(m.id ? '' : '새 메모');
+  setState(m.pending ? '📱 휴대폰에 저장됨 · 전송 대기' : m.id ? '' : '새 메모');
 }
 
 function newMemo() {
-  if (!S.online) return toast('오프라인에서는 작성할 수 없습니다');
   const cat = S.cat.startsWith('__') ? '' : S.cat;
   openEditor({ id: null, title: '', content: '', category: cat, pinned: S.cat === '__pin', offline: false, version: 0, attachments: [], created_at: null, updated_at: null });
   edTitle.focus();
@@ -335,12 +336,18 @@ window.addEventListener('popstate', () => {
 });
 
 function applyReadonly() {
-  const ro = !S.online;
-  edTitle.readOnly = edContent.readOnly = ro;
-  edCat.disabled = ro;
-  for (const id of ['#pinBtn', '#offBtn', '#delBtn']) $(id).disabled = ro;
-  document.querySelectorAll('.att-actions .btn').forEach((l) => (l.style.display = ro ? 'none' : ''));
-  document.querySelectorAll('.att-del').forEach((b) => (b.hidden = ro));
+  // 오프라인에서도 작성·수정·첨부 가능 (휴대폰에 저장 후 전송). 음성 입력과 PC에 있는 것 삭제만 불가
+  const off = !S.online;
+  edTitle.readOnly = edContent.readOnly = false;
+  edCat.disabled = false;
+  $('#pinBtn').disabled = $('#offBtn').disabled = false;
+  $('#delBtn').disabled = off && !(S.cur && isTemp(S.cur.id));
+  document.querySelectorAll('.att-actions .btn').forEach((l) => (l.style.display = ''));
+  $('#dictBtn').style.display = off ? 'none' : '';
+  document.querySelectorAll('.att-del').forEach((b) => {
+    const a = S.cur && S.cur.attachments.find((x) => String(x.id) === b.dataset.del);
+    b.hidden = off && !(a && a.pending);
+  });
 }
 
 function renderMeta() {
@@ -357,7 +364,7 @@ function autoGrow() {
 }
 
 function markDirty() {
-  if (!S.cur || !S.online) return;
+  if (!S.cur) return;
   S.dirty = true;
   setState('입력 중…');
   scheduleSave();
@@ -382,6 +389,7 @@ function scheduleSave(ms = 800) {
 }
 async function flushSave() {
   clearTimeout(saveTimer);
+  while (S.saving || syncing) await new Promise((r) => setTimeout(r, 50));
   if (S.dirty) await save();
   while (S.saving) await new Promise((r) => setTimeout(r, 50));
 }
@@ -396,7 +404,23 @@ async function save(force = false) {
   const c = S.cur;
   if (!c || (!S.dirty && !force) || S.conflict) return;
   if (S.saving) { S.again = true; return; }
+  if (syncing) { scheduleSave(800); return; } // 전송이 끝난 뒤 저장
   if (!c.id && !c.title.trim() && !c.content.trim() && !force) { S.dirty = false; setState('새 메모'); return; }
+  if (!S.online || isTemp(c.id) || S.pendingKeys.has(String(c.id))) {
+    S.saving = true; S.dirty = false;
+    try {
+      await saveOffline(c);
+      setState('📱 휴대폰에 저장됨 · PC 연결되면 자동 전송');
+      if (S.online) setTimeout(syncPending, 300);
+    } catch (e) {
+      S.dirty = true; setState('⚠ 휴대폰 저장 실패');
+      toast('휴대폰에 저장하지 못했습니다: ' + e.message, 4000);
+    } finally {
+      S.saving = false;
+      if (S.again || S.dirty) { S.again = false; scheduleSave(S.dirty ? 1500 : 300); }
+    }
+    return;
+  }
   const body = { title: c.title, content: c.content, category: c.category, pinned: c.pinned, offline: c.offline };
   S.saving = true; S.dirty = false; setState('저장 중…');
   try {
@@ -414,12 +438,19 @@ async function save(force = false) {
   } catch (e) {
     if (e.status === 409) { S.saving = false; return conflict(c, e.data.current); }
     if (e.status === 404) { toast(e.message); S.saving = false; return closeEditor(true); }
-    S.dirty = true;
-    setState(e.status === 0 ? '⚠ PC 연결 끊김 - 저장 안 됨' : '⚠ 저장 실패');
-    if (e.status === 0) toast('PC에 연결되지 않아 저장하지 못했습니다. 연결되면 자동 저장됩니다', 3500);
+    if (e.status === 0) { // PC 연결이 끊김 → 휴대폰에 저장
+      try {
+        await saveOffline(c);
+        setState('📱 휴대폰에 저장됨 · PC 연결되면 자동 전송');
+        toast('PC에 연결되지 않아 휴대폰에 저장했습니다. 연결되면 자동으로 보냅니다', 3500);
+      } catch (err) { S.dirty = true; setState('⚠ 저장 실패'); }
+    } else {
+      S.dirty = true;
+      setState('⚠ 저장 실패');
+    }
   } finally {
     S.saving = false;
-    if (S.again || S.dirty) { S.again = false; if (S.online) scheduleSave(S.dirty ? 1500 : 300); }
+    if (S.again || S.dirty) { S.again = false; scheduleSave(S.dirty ? 1500 : 300); }
   }
 }
 
@@ -447,6 +478,182 @@ async function conflict(mine, theirs) {
   if (v !== 'theirs') toast('다른 기기 내용을 불러왔습니다');
 }
 
+/* ------------------------------------------------------------ 오프라인 작성 */
+// PC와 연결이 안 될 때 휴대폰(IndexedDB)에 저장 → 연결되면 자동 전송
+const isTemp = (id) => typeof id === 'string' && id.startsWith('tmp-');
+const newTmp = (p) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+function localIso() {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+let idbConn = null;
+function idbOpen() {
+  if (idbConn) return Promise.resolve(idbConn);
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('memo-offline', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('pending', { keyPath: 'key' });
+    r.onsuccess = () => res((idbConn = r.result));
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbDo(mode, fn) {
+  const db = await idbOpen();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('pending', mode);
+    const req = fn(tx.objectStore('pending'));
+    tx.oncomplete = () => res(req && req.result);
+    tx.onerror = tx.onabort = () => rej(tx.error || new Error('휴대폰 저장소 오류'));
+  });
+}
+const pendAll = () => idbDo('readonly', (st) => st.getAll()).then((x) => x || []);
+const pendGet = (k) => idbDo('readonly', (st) => st.get(String(k)));
+const pendPut = (p) => idbDo('readwrite', (st) => st.put(p));
+const pendDel = (k) => idbDo('readwrite', (st) => st.delete(String(k)));
+const pendClear = () => idbDo('readwrite', (st) => st.clear());
+
+const blobUrls = new Map();
+function localAtt(f) {
+  if (!blobUrls.has(f.fid)) blobUrls.set(f.fid, URL.createObjectURL(f.blob));
+  return { id: f.fid, memo_id: null, filename: f.name, mime: f.type || 'application/octet-stream', size: f.size,
+    created_at: f.created_at, url: blobUrls.get(f.fid), pending: true };
+}
+
+function updatePendBadge(n) {
+  const b = $('#pendBadge');
+  b.hidden = !n;
+  b.textContent = `⏳ 전송 대기 ${n}`;
+}
+
+async function applyPending() {
+  let all = [];
+  try { all = await pendAll(); } catch (_) {}
+  S.pendingKeys = new Set(all.map((p) => p.key));
+  for (const m of S.memos) { // 전송이 끝났거나 취소된 것 정리
+    if (m.pending && !S.pendingKeys.has(String(m.id))) { m.pending = false; m.attachments = m.attachments.filter((x) => !x.pending); }
+  }
+  S.memos = S.memos.filter((m) => !isTemp(m.id) || S.pendingKeys.has(m.id));
+  for (const p of all) {
+    let m = S.memos.find((x) => String(x.id) === p.key);
+    if (!m) {
+      m = { id: isTemp(p.key) ? p.key : +p.key, title: '', content: '', category: '', pinned: false, offline: false,
+        version: 0, attachments: [], created_at: p.created_at, updated_at: p.updated_at, deleted_at: null };
+      S.memos.push(m);
+    }
+    if (p.fields) Object.assign(m, p.fields);
+    m.updated_at = p.updated_at;
+    m.pending = true;
+    m.attachments = [...m.attachments.filter((a) => !a.pending), ...(p.files || []).map(localAtt)];
+  }
+  sortMemos();
+  updatePendBadge(all.length);
+}
+
+async function refreshLocal() {
+  await applyPending();
+  renderCats(); renderList();
+  if (S.cur) renderMeta();
+}
+
+async function saveOffline(c) {
+  if (!c.id) c.id = newTmp('tmp-');
+  const key = String(c.id);
+  const p = (await pendGet(key)) || { key, base: isTemp(c.id) ? null : c.version, files: [], created_at: c.created_at || localIso() };
+  p.fields = { title: c.title, content: c.content, category: c.category, pinned: !!c.pinned, offline: !!c.offline };
+  p.updated_at = localIso();
+  await pendPut(p);
+  c.updated_at = p.updated_at;
+  if (!c.created_at) c.created_at = p.created_at;
+  await refreshLocal();
+}
+
+async function addFilesOffline(files) {
+  const c = S.cur;
+  if (!c.id) await saveOffline(c);
+  const key = String(c.id);
+  const p = (await pendGet(key)) || { key, base: c.version, files: [], created_at: c.created_at || localIso() };
+  p.files = p.files || [];
+  let total = 0;
+  for (const f of files) {
+    p.files.push({ fid: newTmp('p-'), name: f.name || `사진_${Date.now()}.jpg`, type: f.type || 'application/octet-stream',
+      size: f.size, blob: f, created_at: localIso() });
+    total += f.size;
+  }
+  p.updated_at = localIso();
+  try { await pendPut(p); } catch (e) { return toast('휴대폰에 저장하지 못했습니다 (저장공간 부족?): ' + e.message, 5000); }
+  await refreshLocal();
+  const m = S.memos.find((x) => String(x.id) === key);
+  if (S.cur === c && m) { c.attachments = m.attachments; renderAtts(); setState('📱 휴대폰에 저장됨 · 전송 대기'); }
+  toast(`휴대폰에 저장했습니다 (${fmtSize(total)}). PC와 연결되면 자동으로 올립니다`, 3500);
+  if (S.online) syncPending();
+}
+
+let syncing = false;
+async function syncPending() {
+  if (syncing || !S.online || !S.loggedIn) return;
+  let all;
+  try { all = await pendAll(); } catch (_) { return; }
+  if (!all.length) return;
+  syncing = true;
+  let sent = 0, copies = 0;
+  try {
+    all.sort((a, b) => (a.updated_at < b.updated_at ? -1 : 1));
+    for (const p0 of all) {
+      let p = p0, m = null;
+      let id = isTemp(p.key) ? null : +p.key;
+      if (p.fields) {
+        if (id == null) m = await api('/api/memos', { method: 'POST', json: p.fields });
+        else {
+          try { m = await api(`/api/memos/${id}`, { method: 'PUT', json: { ...p.fields, version: p.base } }); }
+          catch (e) { // PC에서도 수정됐거나 삭제됨 → 덮어쓰지 않고 새 메모로
+            if (e.status !== 409 && e.status !== 404) throw e;
+            m = await api('/api/memos', { method: 'POST', json: { ...p.fields, title: (p.fields.title || '제목 없음') + ' (오프라인 작성본)' } });
+            copies++;
+          }
+        }
+        id = m.id;
+        if (p.files && p.files.length) { // 글은 보냈고 첨부만 남음 (중간에 끊겨도 글이 두 번 가지 않게)
+          const rest = { key: String(id), base: m.version, files: p.files, created_at: p.created_at, updated_at: p.updated_at };
+          await pendPut(rest);
+          if (rest.key !== p.key) await pendDel(p.key);
+          p = rest;
+        }
+      }
+      if (p.files && p.files.length) {
+        const fd = new FormData();
+        for (const f of p.files) fd.append('file', new File([f.blob], f.name, { type: f.type }));
+        try { m = await upload(`/api/memos/${id}/files`, fd); }
+        catch (e) {
+          if (e.status !== 404) throw e;
+          const nm = await api('/api/memos', { method: 'POST', json: { title: '오프라인 첨부 (원래 메모가 삭제됨)' } });
+          id = nm.id; m = await upload(`/api/memos/${id}/files`, fd); copies++;
+        }
+      }
+      await pendDel(p.key);
+      if (p0.key !== p.key) await pendDel(p0.key).catch(() => {});
+      sent++;
+      if (S.cur && String(S.cur.id) === p0.key && m) {
+        S.cur.id = m.id; S.cur.version = m.version; S.cur.created_at = m.created_at; S.cur.updated_at = m.updated_at;
+        S.cur.attachments = m.attachments;
+        renderAtts(); renderMeta(); applyReadonly();
+        setState('PC에 전송됨 ' + fmtDate(m.updated_at));
+      }
+    }
+  } catch (e) {
+    if (![0, 401, 423].includes(e.status)) toast('PC로 보내는 중 오류: ' + e.message + ' (잠시 후 다시 시도합니다)', 4500);
+  } finally {
+    syncing = false;
+  }
+  if (sent) {
+    toast(copies ? `휴대폰에서 쓴 메모 ${sent}개를 PC에 보냈습니다. ${copies}개는 PC에서도 수정돼 '(오프라인 작성본)'으로 따로 저장했습니다`
+      : `휴대폰에서 쓴 메모 ${sent}개를 PC에 보냈습니다`, 5000);
+    await loadMemos().catch(() => {});
+  } else {
+    await refreshLocal().catch(() => {});
+  }
+}
+
+$('#pendBadge').onclick = () => (S.online ? syncPending() : toast('PC와 연결되면 자동으로 보냅니다', 3000));
+
 /* ------------------------------------------------------------ 첨부파일 */
 function attIcon(a) {
   if (a.mime.startsWith('image/')) return `<img class="att-thumb" src="${a.url}" alt="" loading="lazy">`;
@@ -459,7 +666,7 @@ function renderAtts() {
   $('#atts').innerHTML = S.cur.attachments.map((a) => `
     <div class="att" data-id="${a.id}">
       ${attIcon(a)}
-      <span class="att-name"><b>${esc(a.filename)}</b><small>${fmtSize(a.size)} · ${fmtDate(a.created_at)}</small></span>
+      <span class="att-name"><b>${esc(a.filename)}</b><small>${fmtSize(a.size)} · ${fmtDate(a.created_at)}${a.pending ? ' · <span class="pend-tag">⏳ 전송 대기</span>' : ''}</small></span>
       <button class="icon-btn att-del" data-del="${a.id}" aria-label="첨부 삭제"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>`).join('');
   applyReadonly();
@@ -467,8 +674,20 @@ function renderAtts() {
 
 $('#atts').onclick = async (e) => {
   const del = e.target.closest('[data-del]');
-  const att = S.cur.attachments.find((a) => a.id === +(del ? del.dataset.del : (e.target.closest('.att') || {}).dataset?.id));
+  const aid = del ? del.dataset.del : (e.target.closest('.att') || {}).dataset?.id;
+  const att = S.cur.attachments.find((a) => String(a.id) === String(aid));
   if (!att) return;
+  if (del && att.pending) { // 아직 PC에 안 보낸 첨부: 휴대폰에서만 지움
+    if (!(await confirmBox('첨부 취소', `'${att.filename}' 파일을 보내지 않고 지울까요?`, '지우기', true))) return;
+    const key = String(S.cur.id), p = await pendGet(key);
+    if (p) {
+      p.files = (p.files || []).filter((f) => f.fid !== att.id);
+      if (!p.files.length && !p.fields) await pendDel(key); else await pendPut(p);
+    }
+    S.cur.attachments = S.cur.attachments.filter((a) => a !== att);
+    await refreshLocal(); renderAtts();
+    return;
+  }
   if (del) {
     if (!(await confirmBox('첨부파일 삭제', `'${att.filename}' 파일을 삭제할까요?\n삭제하면 되돌릴 수 없습니다.`, '삭제', true))) return;
     try {
@@ -484,8 +703,8 @@ $('#atts').onclick = async (e) => {
 
 async function addFiles(files) {
   if (!files.length || !S.cur) return;
-  if (!S.online) return toast('오프라인에서는 첨부할 수 없습니다');
   await flushSave();
+  if (!S.online || isTemp(S.cur.id) || S.pendingKeys.has(String(S.cur.id))) return addFilesOffline(files);
   if (!S.cur.id) { await save(true); if (!S.cur || !S.cur.id) return toast('메모를 먼저 저장하지 못했습니다'); }
   const c = S.cur;
   const fd = new FormData();
@@ -567,7 +786,7 @@ $('#camIn').onchange = async (e) => addFiles(await pickedFiles(e.target));
 async function cacheFiles(atts) {
   if (!('caches' in window)) return;
   const cache = await caches.open('memo-files');
-  for (const a of atts) {
+  for (const a of atts.filter((x) => !x.pending)) {
     try {
       if (await cache.match(a.url)) continue;
       const r = await fetch(a.url, { credentials: 'same-origin' });
@@ -578,7 +797,7 @@ async function cacheFiles(atts) {
 async function uncacheFiles(atts) {
   if (!('caches' in window)) return;
   const cache = await caches.open('memo-files');
-  for (const a of atts) await cache.delete(a.url);
+  for (const a of atts.filter((x) => !x.pending)) await cache.delete(a.url);
 }
 let offlineBusy = false;
 async function cacheOfflineFiles() {
@@ -900,10 +1119,21 @@ $('#txtBtn').onclick = () => {
 $('#delBtn').onclick = async () => {
   const c = S.cur;
   if (!c.id) { S.dirty = false; return closeEditor(true); }
+  if (isTemp(c.id)) { // PC에 아직 안 보낸 메모
+    if (!(await confirmBox('메모 삭제', '아직 PC에 보내지 않은 메모입니다. 삭제하면 되돌릴 수 없습니다.', '삭제', true))) return;
+    clearTimeout(saveTimer); S.dirty = false;
+    await pendDel(String(c.id));
+    S.memos = S.memos.filter((m) => m.id !== c.id);
+    if (history.state && history.state.ed) history.back();
+    closeEditor(true); await refreshLocal();
+    return toast('삭제했습니다');
+  }
+  if (!S.online) return toast('PC와 연결된 뒤 삭제할 수 있습니다');
   if (!(await confirmBox('메모 삭제', `'${c.title || '제목 없음'}' 메모를 휴지통으로 옮길까요?\n휴지통에서 30일 동안 복원할 수 있습니다.`, '삭제', true))) return;
   try {
     clearTimeout(saveTimer); S.dirty = false;
     await api(`/api/memos/${c.id}`, { method: 'DELETE' });
+    await pendDel(String(c.id)).catch(() => {});
     S.memos = S.memos.filter((m) => m.id !== c.id);
     uncacheFiles(c.attachments);
     if (history.state && history.state.ed) history.back();
@@ -1132,10 +1362,13 @@ async function changePin() {
 }
 
 async function logout() {
-  if (!(await confirmBox('로그아웃', '로그아웃하면 이 기기에 보관된 메모 사본도 지워집니다.', '로그아웃', true))) return;
+  const n = S.pendingKeys.size;
+  if (!(await confirmBox('로그아웃', (n ? `⚠ 아직 PC에 보내지 않은 메모 ${n}개가 함께 지워집니다.\n` : '') + '로그아웃하면 이 기기에 보관된 메모 사본도 지워집니다.', '로그아웃', true))) return;
   await flushSave();
   try { await api('/api/logout', { method: 'POST' }); } catch (_) {}
   if ('caches' in window) { await caches.delete('memo-data'); await caches.delete('memo-files'); }
+  await pendClear().catch(() => {});
+  S.pendingKeys = new Set(); updatePendBadge(0);
   S.memos = []; S.cur = null;
   $('#editor').hidden = true;
   showLogin();
@@ -1169,6 +1402,7 @@ async function poll() {
   try {
     const d = await api('/api/rev');
     if (d.rev !== S.rev && !S.saving) await loadMemos();
+    if (S.pendingKeys.size) syncPending();
     if (S.dirty && !S.saving) scheduleSave(100);
   } catch (_) {}
 }
