@@ -501,10 +501,35 @@ async function addFiles(files) {
       if (c.offline) cacheFiles(m.attachments);
     }
     upsert(m); renderList();
-    toast('첨부했습니다');
+    const orig = [...files].reduce((s, f) => s + (f.origSize || f.size), 0);
+    toast(orig > total ? `첨부했습니다 (사진 ${fmtSize(orig)} → ${fmtSize(total)})` : '첨부했습니다', 3000);
   } catch (e) { toast(`첨부 실패: ${e.message} [${[...files].map((f) => `${f.name} ${fmtSize(f.size)}`).join(', ')}]`, 6000); }
   finally { st.remove(); }
 }
+/* 사진 자동 줄이기: 긴 변 2000px, JPEG 82% (메뉴에서 끌 수 있음) */
+const PHOTO_MAX = 2000, PHOTO_Q = 0.82, PHOTO_MIN_SIZE = 600 * 1024;
+const photoResizeOn = () => localStorage.getItem('photoResize') !== 'off';
+async function shrinkImage(file) {
+  if (!photoResizeOn() || !/^image\/(jpeg|png|webp)$/.test(file.type) || file.size < PHOTO_MIN_SIZE) return file;
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); // 사진 회전 정보 반영
+    const scale = Math.min(1, PHOTO_MAX / Math.max(bmp.width, bmp.height));
+    const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+    g.drawImage(bmp, 0, 0, w, h);
+    if (bmp.close) bmp.close();
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', PHOTO_Q));
+    cv.width = cv.height = 0;
+    if (!blob || blob.size >= file.size) return file;
+    const out = new File([blob], file.name.replace(/\.(png|webp|jpe?g)$/i, '') + '.jpg', { type: 'image/jpeg' });
+    out.origSize = file.size;
+    return out;
+  } catch (_) { return file; } // 줄이기에 실패하면 원본 그대로
+}
+
 // 안드로이드는 고른 파일을 '나중에 읽는 연결'로 넘기므로, 고르는 즉시 메모리로 읽어 둔 뒤 업로드
 async function pickedFiles(input) {
   const list = [...input.files];
@@ -513,7 +538,12 @@ async function pickedFiles(input) {
     try {
       const buf = await f.arrayBuffer();
       if (!buf.byteLength) { toast(`'${f.name}' 파일을 휴대폰에서 읽지 못했습니다 (0바이트)`, 4000); continue; }
-      out.push(new File([buf], f.name || `사진_${Date.now()}.jpg`, { type: f.type || 'application/octet-stream' }));
+      let file = new File([buf], f.name || `사진_${Date.now()}.jpg`, { type: f.type || 'application/octet-stream' });
+      if (file.type.startsWith('image/') && photoResizeOn() && file.size >= PHOTO_MIN_SIZE) {
+        toast('사진 크기를 줄이는 중…', 8000);
+        file = await shrinkImage(file);
+      }
+      out.push(file);
     } catch (err) {
       toast(`'${f.name}' 파일을 읽지 못했습니다: ${err.message}`, 4500);
     }
@@ -912,6 +942,7 @@ $('#emptyTrash').onclick = async () => {
 
 /* ------------------------------------------------------------ 메뉴 */
 $('#menuBtn').onclick = () => {
+  $('[data-act="photo"]').textContent = `📷 사진 자동 줄이기: ${photoResizeOn() ? '켬 (약 1MB)' : '끔 (원본)'}`;
   document.querySelectorAll('.sheet-item').forEach((b) => {
     const needNet = ['cats', 'trash', 'backup', 'restore', 'pin', 'logout', 'connect'].includes(b.dataset.act);
     b.disabled = needNet && !S.online;
@@ -925,6 +956,10 @@ $('#sheet').onclick = async (e) => {
   $('#sheet').hidden = true;
   const act = b.dataset.act;
   if (act === 'theme') toggleTheme();
+  else if (act === 'photo') {
+    localStorage.setItem('photoResize', photoResizeOn() ? 'off' : 'on');
+    toast(photoResizeOn() ? '사진을 자동으로 줄여서 올립니다' : '사진을 원본 그대로 올립니다', 3000);
+  }
   else if (act === 'cats') manageCats();
   else if (act === 'trash') openTrash();
   else if (act === 'backup') { await flushSave(); location.href = '/api/backup'; toast('백업 파일을 만드는 중입니다…', 3000); }
