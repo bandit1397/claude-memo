@@ -4,6 +4,7 @@
 - 같은 Wi-Fi 또는 Tailscale로 휴대폰에서 접속
 """
 import argparse
+import io
 import json
 import mimetypes
 import os
@@ -26,6 +27,8 @@ from functools import wraps
 from flask import (Flask, Response, abort, g, jsonify, request, send_file,
                    send_from_directory, session)
 from werkzeug.security import check_password_hash, generate_password_hash
+
+import crypto_store as cs
 
 # Windows 레지스트리 설정에 따라 .js가 text/plain으로 나가는 문제 방지
 mimetypes.add_type("text/javascript", ".js")
@@ -135,6 +138,7 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 def connect():
     c = sqlite3.connect(DB, timeout=15)
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA secure_delete=ON")  # 지운 내용을 0으로 덮어씀
     return c
 
 
@@ -185,6 +189,47 @@ def bump(c=None):
               "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
 
 
+# ---------------------------------------------------------------- 암호화
+CIPHER = None          # 잠금 해제되면 메모리에만 존재 (디스크에 저장 안 함)
+ENC_LOCK = threading.RLock()
+MIN_ENC_PIN = 6
+
+
+def enc_on(c=None):
+    c = c or db()
+    r = c.execute("SELECT value FROM settings WHERE key='enc_on'").fetchone()
+    return bool(r and r["value"] == "1")
+
+
+def E(s):
+    return CIPHER.enc(s) if CIPHER else s
+
+
+def D(s):
+    if CIPHER:
+        return CIPHER.dec(s)
+    return "" if isinstance(s, str) and s.startswith(cs.FIELD_PREFIX) else s
+
+
+def unlock_with(secret, salt_key, wrap_key, c=None):
+    """비밀번호(또는 복구 코드)로 데이터 열쇠를 풀어 CIPHER 설정. 성공하면 열쇠 반환."""
+    global CIPHER
+    c = c or db()
+    vals = {r["key"]: r["value"] for r in c.execute(
+        "SELECT key, value FROM settings WHERE key IN (?,?)", (salt_key, wrap_key))}
+    dk = cs.unwrap(cs.derive(secret, vals[salt_key]), vals[wrap_key])
+    CIPHER = cs.Cipher(dk)
+    return dk
+
+
+def store_wrap(secret, salt_key, wrap_key, dk, c=None):
+    c = c or db()
+    salt = cs.new_salt()
+    for k, v in ((salt_key, salt), (wrap_key, cs.wrap(cs.derive(secret, salt), dk))):
+        c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                  (k, v))
+
+
 def purge_memo(c, memo_id):
     for a in c.execute("SELECT stored FROM attachments WHERE memo_id=?", (memo_id,)).fetchall():
         remove_file(a["stored"])
@@ -210,12 +255,12 @@ def cleanup_orphans(c):
 
 
 def att_dict(a):
-    return {"id": a["id"], "memo_id": a["memo_id"], "filename": a["filename"], "mime": a["mime"],
+    return {"id": a["id"], "memo_id": a["memo_id"], "filename": D(a["filename"]), "mime": a["mime"],
             "size": a["size"], "created_at": a["created_at"], "url": f"/files/{a['id']}"}
 
 
 def memo_dict(r, atts):
-    return {"id": r["id"], "title": r["title"], "content": r["content"], "category": r["category"],
+    return {"id": r["id"], "title": D(r["title"]), "content": D(r["content"]), "category": r["category"],
             "pinned": bool(r["pinned"]), "offline": bool(r["offline"]), "created_at": r["created_at"],
             "updated_at": r["updated_at"], "deleted_at": r["deleted_at"], "version": r["version"],
             "attachments": atts}
@@ -261,6 +306,8 @@ def login_required(f):
     def w(*a, **kw):
         if not session.get("auth") or session.get("pin_ver") != setting("pin_ver"):
             return jsonify(error="로그인이 필요합니다"), 401
+        if CIPHER is None and enc_on():
+            return jsonify(error="PC가 다시 시작되어 잠겨 있습니다. 비밀번호를 입력하세요", locked=True), 423
         return f(*a, **kw)
     return w
 
@@ -302,7 +349,8 @@ def headers(res):
 # ---------------------------------------------------------------- 인증 API
 @app.get("/api/status")
 def status():
-    return jsonify(setup_needed=not setting("pin_hash"),
+    on = enc_on()
+    return jsonify(setup_needed=not setting("pin_hash"), encrypted=on, locked=on and CIPHER is None,
                    logged_in=bool(session.get("auth")) and session.get("pin_ver") == setting("pin_ver"))
 
 
@@ -336,6 +384,14 @@ def login():
     h = setting("pin_hash")
     if h and check_password_hash(h, pin):
         FAILS.pop(ip, None)
+        if enc_on() and CIPHER is None:
+            try:
+                with ENC_LOCK:
+                    unlock_with(pin, "enc_salt", "enc_wrap")
+                log("암호화 잠금 해제")
+            except Exception as e:
+                log("잠금 해제 실패:", repr(e))
+                return jsonify(error="암호를 풀지 못했습니다. 복구 코드를 사용하세요"), 500
         session.permanent = True
         session["auth"], session["pin_ver"] = True, setting("pin_ver")
         return jsonify(ok=True)
@@ -362,6 +418,10 @@ def change_pin():
         return jsonify(error="현재 비밀번호가 틀렸습니다"), 400
     if not valid_pin(d.get("new")):
         return jsonify(error="새 비밀번호는 4자 이상이어야 합니다"), 400
+    if enc_on():
+        if len(d["new"]) < MIN_ENC_PIN:
+            return jsonify(error=f"암호화 사용 중에는 비밀번호가 {MIN_ENC_PIN}자 이상이어야 합니다"), 400
+        store_wrap(d["new"], "enc_salt", "enc_wrap", CIPHER.key)
     set_setting("pin_hash", generate_password_hash(d["new"]))
     ver = secrets.token_hex(8)  # 다른 기기 로그인은 모두 해제
     set_setting("pin_ver", ver)
@@ -381,7 +441,8 @@ def rev():
 @login_required
 def list_memos():
     cats = [r["name"] for r in db().execute("SELECT name FROM categories ORDER BY sort, name")]
-    return jsonify(rev=setting("rev", "1"), memos=load_memos("deleted_at IS NULL"), categories=cats)
+    return jsonify(rev=setting("rev", "1"), memos=load_memos("deleted_at IS NULL"), categories=cats,
+                   encrypted=enc_on())
 
 
 @app.get("/api/trash")
@@ -396,6 +457,14 @@ def search():
     q = (request.args.get("q") or "").strip()
     if not q:
         return jsonify(ids=[])
+    if enc_on():
+        ql = q.lower()
+        ids = set()
+        for a in db().execute("SELECT a.memo_id, a.text, a.filename FROM attachments a JOIN memos m "
+                              "ON m.id=a.memo_id WHERE m.deleted_at IS NULL"):
+            if ql in (D(a["text"]) or "").lower() or ql in (D(a["filename"]) or "").lower():
+                ids.add(a["memo_id"])
+        return jsonify(ids=sorted(ids))
     like = f"%{q}%"
     rows = db().execute(
         "SELECT DISTINCT a.memo_id FROM attachments a JOIN memos m ON m.id=a.memo_id "
@@ -408,6 +477,8 @@ def clean_fields(d):
     for k in ("title", "content", "category"):
         if k in d:
             out[k] = str(d[k] or "")[: 2_000_000 if k == "content" else 500]
+            if k != "category":
+                out[k] = E(out[k])
     for k in ("pinned", "offline"):
         if k in d:
             out[k] = 1 if d[k] else 0
@@ -521,6 +592,7 @@ def delete_category():
 
 # ---------------------------------------------------------------- 첨부파일
 def extract_pdf_text(att_id, path):
+    """path: 파일 경로 또는 BytesIO(암호화 전 원본)"""
     try:
         from pypdf import PdfReader
         r = PdfReader(path)
@@ -531,11 +603,11 @@ def extract_pdf_text(att_id, path):
             parts.append(p.extract_text() or "")
         text = "\n".join(parts)[:1_000_000]
         c = connect()
-        c.execute("UPDATE attachments SET text=? WHERE id=?", (text, att_id))
+        c.execute("UPDATE attachments SET text=? WHERE id=?", (E(text), att_id))
         c.commit()
         c.close()
     except Exception as e:
-        log("PDF 글자 추출 실패:", os.path.basename(path), e)
+        log("PDF 글자 추출 실패:", att_id, e)
 
 
 @app.post("/api/memos/<int:memo_id>/files")
@@ -554,21 +626,32 @@ def upload(memo_id):
         ext = os.path.splitext(name)[1].lower()
         if not re.match(r"^\.[a-z0-9]{1,10}$", ext):
             ext = ""
-        stored = uuid.uuid4().hex + ext
-        path = os.path.join(FILES, stored)
-        fs.save(path)
-        if os.path.getsize(path) == 0:
-            os.remove(path)
-            continue
         mime = fs.mimetype or mimetypes.guess_type(name)[0] or "application/octet-stream"
         if ext == ".pdf":
             mime = "application/pdf"
-        size = os.path.getsize(path)
+        pdf_src = None
+        if CIPHER:
+            stored = uuid.uuid4().hex + ".bin"   # 암호화 파일은 확장자도 숨김
+            path = os.path.join(FILES, stored)
+            src = fs.stream
+            if mime == "application/pdf":       # 글자 추출용 원본은 메모리에만
+                pdf_src = io.BytesIO(fs.read())
+                src = io.BytesIO(pdf_src.getvalue())
+            size = CIPHER.encrypt_file(src, path)
+        else:
+            stored = uuid.uuid4().hex + ext
+            path = os.path.join(FILES, stored)
+            fs.save(path)
+            size = os.path.getsize(path)
+            pdf_src = path
+        if size == 0:
+            os.remove(path)
+            continue
         cur = db().execute("INSERT INTO attachments(memo_id,filename,stored,mime,size,created_at) VALUES(?,?,?,?,?,?)",
-                           (memo_id, name, stored, mime, size, now()))
+                           (memo_id, E(name), stored, mime, size, now()))
         saved.append(cur.lastrowid)
         if mime == "application/pdf":
-            threading.Thread(target=extract_pdf_text, args=(cur.lastrowid, path), daemon=True).start()
+            threading.Thread(target=extract_pdf_text, args=(cur.lastrowid, pdf_src), daemon=True).start()
     db().execute("UPDATE memos SET updated_at=?, version=version+1 WHERE id=?", (now(), memo_id))
     bump()
     db().commit()
@@ -599,8 +682,16 @@ def get_file(att_id):
     if not os.path.exists(path):
         abort(404)
     inline = a["mime"] in INLINE_MIME and request.args.get("download") != "1"
+    if cs.is_encrypted_file(path):
+        from urllib.parse import quote
+        name = D(a["filename"]) or "file"
+        res = Response(CIPHER.decrypt_iter(path), mimetype=a["mime"] if inline else "application/octet-stream")
+        res.headers["Content-Length"] = str(a["size"])
+        res.headers["Content-Disposition"] = f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}"
+        res.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        return res
     res = send_file(path, mimetype=a["mime"] if inline else "application/octet-stream",
-                    as_attachment=not inline, download_name=a["filename"], conditional=True)
+                    as_attachment=not inline, download_name=D(a["filename"]), conditional=True)
     res.headers["Cache-Control"] = "private, max-age=31536000, immutable"
     return res
 
@@ -685,20 +776,149 @@ def restore():
                 if name.startswith("files/") and STORED_RE.match(name[6:]):
                     with z.open(name) as s, open(os.path.join(FILES, name[6:]), "wb") as o:
                         shutil.copyfileobj(s, o)
-            # 비밀번호는 현재 PC의 것을 유지
+            global CIPHER
+            backup_enc = bool(t.execute("SELECT 1 FROM settings WHERE key='enc_on' AND value='1'").fetchone())
+            was_enc = enc_on()
             keep = {k: setting(k) for k in ("pin_hash", "pin_ver")}
             live = connect()
             t.backup(live)
             t.close()
-            for k, v in keep.items():
-                live.execute("INSERT INTO settings(key,value) VALUES(?,?) "
-                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+            if not backup_enc:  # 암호화 안 된 백업: 현재 비밀번호 유지, 암호화 꺼짐
+                for k, v in keep.items():
+                    live.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+            with ENC_LOCK:
+                CIPHER = None  # 암호화 백업이면 백업 당시 비밀번호로 다시 로그인
             bump(live)
             live.commit()
             live.close()
-        return jsonify(ok=True, count=n)
+            log("백업 복원:", "암호화 백업" if backup_enc else "일반 백업")
+        return jsonify(ok=True, count=n, relogin=backup_enc, enc_off=was_enc and not backup_enc)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- 암호화 켜기 / 복구
+def migrate_encrypt(c, cipher):
+    """기존 평문 메모·첨부파일을 암호화. 파일은 새 이름으로 만든 뒤 DB를 바꾸고 마지막에 원본 삭제."""
+    for r in c.execute("SELECT id, title, content FROM memos").fetchall():
+        c.execute("UPDATE memos SET title=?, content=? WHERE id=?", (cipher.enc(r["title"]), cipher.enc(r["content"]), r["id"]))
+    old_files, new_files = [], []
+    try:
+        for a in c.execute("SELECT * FROM attachments").fetchall():
+            src = os.path.join(FILES, a["stored"])
+            if not os.path.exists(src) or cs.is_encrypted_file(src):
+                continue
+            stored = uuid.uuid4().hex + ".bin"
+            dst = os.path.join(FILES, stored)
+            with open(src, "rb") as f:
+                cipher.encrypt_file(f, dst)
+            new_files.append(dst)
+            old_files.append(a["stored"])
+            c.execute("UPDATE attachments SET filename=?, stored=?, text=? WHERE id=?",
+                      (cipher.enc(a["filename"]), stored, cipher.enc(a["text"]), a["id"]))
+    except BaseException:
+        for f in new_files:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        raise
+    return old_files
+
+
+@app.post("/api/encryption")
+@login_required
+def enable_encryption():
+    global CIPHER
+    d = request.get_json(silent=True) or {}
+    if enc_on():
+        return jsonify(error="이미 암호화되어 있습니다"), 400
+    if not check_password_hash(setting("pin_hash"), d.get("pin") or ""):
+        return jsonify(error="현재 비밀번호가 틀렸습니다"), 400
+    new_pin = d.get("new_pin") or ""
+    secret = new_pin or d["pin"]
+    if not valid_pin(secret) or len(secret) < MIN_ENC_PIN:
+        return jsonify(error=f"암호화하려면 비밀번호가 {MIN_ENC_PIN}자 이상이어야 합니다. 새 비밀번호를 정해 주세요",
+                       need_new_pin=True), 400
+    with ENC_LOCK:
+        dk = cs.new_key()
+        cipher = cs.Cipher(dk)
+        code = cs.new_recovery_code()
+        c = connect()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            old_files = migrate_encrypt(c, cipher)
+            store_wrap(secret, "enc_salt", "enc_wrap", dk, c)
+            store_wrap(cs.normalize_code(code), "enc_rsalt", "enc_rwrap", dk, c)
+            c.execute("INSERT INTO settings(key,value) VALUES('enc_on','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+            ver = None
+            if new_pin:
+                ver = secrets.token_hex(8)
+                for k, v in (("pin_hash", generate_password_hash(new_pin)), ("pin_ver", ver)):
+                    c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                              (k, v))
+            bump(c)
+            c.commit()
+        except Exception:
+            c.rollback()
+            c.close()
+            raise
+        CIPHER = cipher
+        for f in old_files:
+            remove_file(f)
+        # 평문이 남아 있던 흔적 정리: DB 압축, 예전(평문) 백업 삭제 후 새 암호화 백업
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c.execute("VACUUM")
+        c.close()
+        removed = 0
+        for f in os.listdir(BACKUPS):
+            if f.endswith(".zip"):
+                try:
+                    os.remove(os.path.join(BACKUPS, f))
+                    removed += 1
+                except OSError:
+                    pass
+        try:
+            make_backup(os.path.join(BACKUPS, f"auto-{datetime.now():%Y%m%d}.zip"))
+        except Exception as e:
+            log("암호화 후 백업 실패:", e)
+    if ver:
+        session["pin_ver"] = ver
+    log(f"암호화 켬 (예전 평문 백업 {removed}개 삭제)")
+    return jsonify(ok=True, recovery_code=code)
+
+
+@app.post("/api/recover")
+def recover():
+    global CIPHER
+    ip = client_ip()
+    cnt, until = FAILS.get(ip, [0, 0])
+    if until > time.time():
+        return jsonify(error=f"잠시 후 다시 시도하세요 ({int(until - time.time())}초)"), 429
+    if not enc_on():
+        return jsonify(error="암호화를 사용하지 않습니다"), 400
+    d = request.get_json(silent=True) or {}
+    new_pin = d.get("new_pin") or ""
+    if not valid_pin(new_pin) or len(new_pin) < MIN_ENC_PIN:
+        return jsonify(error=f"새 비밀번호는 {MIN_ENC_PIN}자 이상이어야 합니다"), 400
+    try:
+        with ENC_LOCK:
+            dk = unlock_with(cs.normalize_code(d.get("code")), "enc_rsalt", "enc_rwrap")
+    except Exception:
+        cnt += 1
+        FAILS[ip] = [0, time.time() + 300] if cnt >= 5 else [cnt, 0]
+        return jsonify(error=f"복구 코드가 틀렸습니다 ({cnt}/5)"), 400
+    FAILS.pop(ip, None)
+    store_wrap(new_pin, "enc_salt", "enc_wrap", dk)
+    set_setting("pin_hash", generate_password_hash(new_pin))
+    ver = secrets.token_hex(8)
+    set_setting("pin_ver", ver)
+    db().commit()
+    session.permanent = True
+    session["auth"], session["pin_ver"] = True, ver
+    log("복구 코드로 비밀번호 재설정")
+    return jsonify(ok=True)
 
 
 # ---------------------------------------------------------------- 접속 주소

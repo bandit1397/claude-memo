@@ -9,7 +9,7 @@ const S = {
   online: true, trash: false, trashMemos: [], loggedIn: false,
 };
 const PDFJS = '/static/vendor/pdfjs/';
-const APP_VER = 'v7'; // sw.js의 VER와 같이 올릴 것
+const APP_VER = 'v8'; // sw.js의 VER와 같이 올릴 것
 
 /* ------------------------------------------------------------ 공통 */
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -52,6 +52,7 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = await res.json(); } catch (_) {}
   if (res.status === 401 && !path.startsWith('/api/login')) { S.loggedIn = false; showLogin(); }
+  if (res.status === 423) { S.loggedIn = false; showLogin(); }
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
 }
@@ -123,9 +124,11 @@ async function showLogin(errMsg) {
   try { st = await api('/api/status'); } catch (e) { $('#loginErr').textContent = e.message; }
   const setup = st && st.setup_needed;
   S.setup = setup;
+  $('#forgotBtn').hidden = !(st && st.encrypted);
   $('#pin2').hidden = !setup;
   $('#pin2').required = !!setup;
-  $('#loginMsg').textContent = setup ? '처음 사용합니다. 사용할 비밀번호(4자 이상)를 정하세요' : '비밀번호를 입력하세요';
+  $('#loginMsg').textContent = setup ? '처음 사용합니다. 사용할 비밀번호(4자 이상)를 정하세요'
+    : st && st.locked ? '🔒 PC가 다시 시작되어 메모가 잠겨 있습니다. 비밀번호를 입력하면 풀립니다' : '비밀번호를 입력하세요';
   $('#loginBtn').textContent = setup ? '비밀번호 만들기' : '들어가기';
   setTimeout(() => $('#pin').focus(), 50);
 }
@@ -163,7 +166,7 @@ async function enterApp() {
 /* ------------------------------------------------------------ 목록 */
 async function loadMemos() {
   const d = await api('/api/memos');
-  S.memos = d.memos; S.cats = d.categories; S.rev = d.rev;
+  S.memos = d.memos; S.cats = d.categories; S.rev = d.rev; S.encrypted = !!d.encrypted;
   if (S.cur && S.cur.id && !S.dirty && !S.saving && !S.conflict) {
     const m = S.memos.find((x) => x.id === S.cur.id);
     if (!m) { toast('다른 기기에서 삭제된 메모입니다'); closeEditor(true); }
@@ -909,6 +912,82 @@ $('#delBtn').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
+/* ------------------------------------------------------------ 암호화 */
+async function encryptionDialog() {
+  if (S.encrypted) {
+    return dialog({ title: '🔒 데이터 암호화: 켜짐', body:
+      'PC에 저장된 메모 내용·첨부파일·백업이 암호화되어 있습니다.\n\n'
+      + '• PC를 다시 켜면 잠긴 상태로 시작합니다. 휴대폰이나 PC에서 비밀번호를 한 번 입력하면 풀립니다.\n'
+      + '• 비밀번호를 잊으면 로그인 화면의 [비밀번호를 잊었어요]에서 복구 코드로 다시 정할 수 있습니다.\n'
+      + '• 휴대폰에 보관(⬇)한 메모는 휴대폰 화면 잠금으로 보호하세요.',
+      buttons: [{ label: '닫기', value: true, cls: 'primary' }] });
+  }
+  const w = document.createElement('div');
+  w.style.display = 'grid'; w.style.gap = '8px';
+  w.innerHTML = `<p>PC에 저장된 <b>메모 제목·내용, 첨부파일(사진·PDF·녹음), 백업</b>을 암호화합니다.
+PC나 백업 파일이 유출돼도 비밀번호 없이는 볼 수 없습니다.
+
+⚠ 알아 두세요
+• PC를 다시 켜면 <b>잠긴 상태</b>로 시작 → 비밀번호를 한 번 입력하면 풀립니다
+• 비밀번호는 <b>6자 이상</b> 필요 (숫자+문자를 섞으면 더 안전)
+• 켜면 끌 수 없고, 예전(암호화 안 된) 백업 파일은 지워집니다
+• 다음 화면의 <b>복구 코드</b>를 꼭 적어 두세요. 비밀번호와 복구 코드를 모두 잊으면 메모를 열 수 없습니다</p>
+    <input type="password" id="e0" placeholder="현재 비밀번호" required>
+    <input type="password" id="e1" placeholder="새 비밀번호 (현재 것이 6자 미만이면 필수)">
+    <input type="password" id="e2" placeholder="새 비밀번호 확인">`;
+  w.querySelector('p').style.whiteSpace = 'pre-line';
+  const ok = await dialog({ title: '🔒 데이터 암호화 켜기', body: w, buttons: [{ label: '취소', value: false }, { label: '암호화 켜기', value: true, cls: 'primary', submit: true }] });
+  if (!ok) return;
+  const [pin, n1, n2] = ['#e0', '#e1', '#e2'].map((x) => w.querySelector(x).value);
+  if (n1 !== n2) return toast('새 비밀번호 확인이 일치하지 않습니다', 3500);
+  await flushSave();
+  toast('암호화하는 중입니다… (첨부파일이 많으면 1~2분)', 120000);
+  try {
+    const d = await api('/api/encryption', { method: 'POST', json: { pin, new_pin: n1 } });
+    S.encrypted = true;
+    toast('암호화를 켰습니다', 2500);
+    await showRecoveryCode(d.recovery_code);
+    await loadMemos();
+  } catch (e) {
+    toast(e.message, 5000);
+  }
+}
+
+async function showRecoveryCode(code) {
+  const w = document.createElement('div');
+  w.style.display = 'grid'; w.style.gap = '10px';
+  w.innerHTML = `<p>비밀번호를 잊었을 때 이 코드로 다시 정할 수 있습니다.
+<b>종이에 적어 안전한 곳에 보관</b>하세요. 이 화면은 다시 볼 수 없습니다.</p>
+    <div class="rcode">${esc(code)}</div>
+    <button type="button" class="btn" id="rcCopy">코드 복사</button>
+    <label class="check" style="justify-content:flex-start"><input type="checkbox" id="rcOk"> 복구 코드를 적어 두었습니다</label>`;
+  w.querySelector('p').style.whiteSpace = 'pre-line';
+  w.querySelector('#rcCopy').onclick = async () => toast((await copyText(code)) ? '복사했습니다. 메모장이 아닌 안전한 곳에 붙여 두세요' : '복사하지 못했습니다');
+  for (;;) {
+    await dialog({ title: '🔑 복구 코드', body: w, buttons: [{ label: '확인', value: true, cls: 'primary' }] });
+    if (w.querySelector('#rcOk').checked) return;
+    toast('복구 코드를 적어 두고 체크해 주세요', 3000);
+  }
+}
+
+$('#forgotBtn').onclick = async () => {
+  const w = document.createElement('div');
+  w.style.display = 'grid'; w.style.gap = '8px';
+  w.innerHTML = `<p>암호화를 켤 때 받은 복구 코드를 입력하고 새 비밀번호를 정하세요.</p>
+    <input type="text" id="r0" placeholder="복구 코드 (예: ABCD-EFGH-...)" autocapitalize="characters" required>
+    <input type="password" id="r1" placeholder="새 비밀번호 (6자 이상)" required minlength="6">
+    <input type="password" id="r2" placeholder="새 비밀번호 확인" required>`;
+  const ok = await dialog({ title: '비밀번호 다시 정하기', body: w, buttons: [{ label: '취소', value: false }, { label: '확인', value: true, cls: 'primary', submit: true }] });
+  if (!ok) return;
+  const [code, n1, n2] = ['#r0', '#r1', '#r2'].map((x) => w.querySelector(x).value);
+  if (n1 !== n2) return ($('#loginErr').textContent = '새 비밀번호 확인이 일치하지 않습니다');
+  try {
+    await api('/api/recover', { method: 'POST', json: { code, new_pin: n1 } });
+    toast('비밀번호를 새로 정했습니다');
+    await enterApp();
+  } catch (e) { $('#loginErr').textContent = e.message; }
+};
+
 /* ------------------------------------------------------------ 휴지통 */
 async function openTrash() {
   await flushSave();
@@ -948,10 +1027,11 @@ $('#emptyTrash').onclick = async () => {
 
 /* ------------------------------------------------------------ 메뉴 */
 $('#menuBtn').onclick = () => {
+  $('[data-act="encrypt"]').textContent = `🔒 데이터 암호화: ${S.encrypted ? '켜짐' : '꺼짐'}`;
   $('[data-act="refresh"]').textContent = `🔄 새로고침 (앱 버전 ${APP_VER})`;
   $('[data-act="photo"]').textContent = `📷 사진 자동 줄이기: ${photoResizeOn() ? '켬 (약 1MB)' : '끔 (원본)'}`;
   document.querySelectorAll('.sheet-item').forEach((b) => {
-    const needNet = ['cats', 'trash', 'backup', 'restore', 'pin', 'logout', 'connect'].includes(b.dataset.act);
+    const needNet = ['cats', 'trash', 'backup', 'restore', 'pin', 'logout', 'connect', 'encrypt'].includes(b.dataset.act);
     b.disabled = needNet && !S.online;
   });
   $('#sheet').hidden = false;
@@ -963,6 +1043,7 @@ $('#sheet').onclick = async (e) => {
   $('#sheet').hidden = true;
   const act = b.dataset.act;
   if (act === 'theme') toggleTheme();
+  else if (act === 'encrypt') encryptionDialog();
   else if (act === 'photo') {
     localStorage.setItem('photoResize', photoResizeOn() ? 'off' : 'on');
     toast(photoResizeOn() ? '사진을 자동으로 줄여서 올립니다' : '사진을 원본 그대로 올립니다', 3000);
@@ -1039,7 +1120,7 @@ async function changePin() {
   const w = document.createElement('div');
   w.style.display = 'grid'; w.style.gap = '8px';
   w.innerHTML = `<input type="password" id="p0" placeholder="현재 비밀번호" required>
-    <input type="password" id="p1" placeholder="새 비밀번호 (4자 이상)" required minlength="4">
+    <input type="password" id="p1" placeholder="새 비밀번호 (${S.encrypted ? '6' : '4'}자 이상)" required minlength="${S.encrypted ? 6 : 4}">
     <input type="password" id="p2" placeholder="새 비밀번호 확인" required>
     <p>변경하면 다른 기기는 다시 로그인해야 합니다.</p>`;
   const ok = await dialog({ title: '비밀번호 변경', body: w, buttons: [{ label: '취소', value: false }, { label: '변경', value: true, cls: 'primary', submit: true }] });
@@ -1071,8 +1152,14 @@ $('#restoreIn').onchange = async (e) => {
   try {
     const d = await upload('/api/restore', fd);
     if (S.cur) closeEditor(true);
+    if (d.relogin) {
+      S.loggedIn = false;
+      showLogin(`복원했습니다 (메모 ${d.count}개). 백업 당시 비밀번호로 로그인하세요`);
+      return;
+    }
     await loadMemos();
-    toast(`복원했습니다 (메모 ${d.count}개)`);
+    toast(d.enc_off ? `복원했습니다 (메모 ${d.count}개). 암호화되지 않은 백업이라 암호화가 꺼졌습니다. 메뉴에서 다시 켜세요`
+      : `복원했습니다 (메모 ${d.count}개)`, d.enc_off ? 7000 : 2500);
   } catch (err) { toast('복원 실패: ' + err.message, 4000); }
 };
 
@@ -1117,7 +1204,7 @@ async function start() {
   }
   try {
     const st = await api('/api/status');
-    if (st.logged_in) return await enterApp();
+    if (st.logged_in && !st.locked) return await enterApp();
   } catch (_) {}
   showLogin(S.online ? '' : 'PC에 연결할 수 없습니다. PC에서 메모장이 실행 중인지 확인하세요');
 }
