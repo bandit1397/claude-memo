@@ -272,6 +272,25 @@ def csrf_guard():
 
 
 @app.after_request
+def access_log(res):
+    # 진단용: 변경 요청과 오류만 기록 (내용은 기록하지 않음)
+    if request.method not in ("GET", "HEAD") or res.status_code >= 400:
+        size = request.content_length or 0
+        log(f"{request.method} {request.path} → {res.status_code} ({size // 1024}KB, {client_ip()})")
+    return res
+
+
+@app.errorhandler(Exception)
+def server_error(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):
+        return e
+    import traceback
+    log("서버 오류:", request.method, request.path, "\n" + traceback.format_exc())
+    return jsonify(error="서버 오류가 발생했습니다"), 500
+
+
+@app.after_request
 def headers(res):
     res.headers.setdefault("X-Content-Type-Options", "nosniff")
     res.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -524,8 +543,11 @@ def extract_pdf_text(att_id, path):
 def upload(memo_id):
     if not get_memo(memo_id):
         return jsonify(error="메모가 없습니다"), 404
+    files = [fs for fs in request.files.getlist("file") if fs and fs.filename]
+    if not files:
+        return jsonify(error="받은 파일이 없습니다. 다시 첨부해 주세요"), 400
     saved = []
-    for fs in request.files.getlist("file"):
+    for fs in files:
         name = os.path.basename((fs.filename or "file").replace("\\", "/"))[:200] or "file"
         ext = os.path.splitext(name)[1].lower()
         if not re.match(r"^\.[a-z0-9]{1,10}$", ext):
@@ -533,6 +555,9 @@ def upload(memo_id):
         stored = uuid.uuid4().hex + ext
         path = os.path.join(FILES, stored)
         fs.save(path)
+        if os.path.getsize(path) == 0:
+            os.remove(path)
+            continue
         mime = fs.mimetype or mimetypes.guess_type(name)[0] or "application/octet-stream"
         if ext == ".pdf":
             mime = "application/pdf"

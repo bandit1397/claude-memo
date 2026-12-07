@@ -492,7 +492,9 @@ async function addFiles(files) {
   const label = `${files.length}개 파일 (${fmtSize(total)})`;
   st.textContent = `⏫ 올리는 중… ${label}`;
   try {
+    const before = c.attachments.length;
     const m = await upload(`/api/memos/${c.id}/files`, fd, (p) => (st.textContent = `⏫ 올리는 중… ${Math.round(p * 100)}% · ${label}`));
+    if (m.attachments.length <= before) throw new ApiError(400, { error: 'PC에 파일이 저장되지 않았습니다' });
     if (S.cur === c) {
       c.attachments = m.attachments; c.version = m.version; c.updated_at = m.updated_at;
       renderAtts(); renderMeta();
@@ -503,8 +505,9 @@ async function addFiles(files) {
   } catch (e) { toast('첨부 실패: ' + e.message, 3500); }
   finally { st.remove(); }
 }
-$('#fileIn').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
-$('#camIn').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
+// 주의: 입력 칸을 비우면 FileList도 비워지므로 먼저 배열로 복사해서 넘김
+$('#fileIn').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; addFiles(f); };
+$('#camIn').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; addFiles(f); };
 
 /* 오프라인 보관: 휴대폰 캐시에 첨부파일 저장 */
 async function cacheFiles(atts) {

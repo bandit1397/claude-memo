@@ -1,5 +1,5 @@
 /* 오프라인 지원: 화면 파일, 마지막 메모 목록, 열어본 첨부파일을 휴대폰에 보관 */
-const VER = 'v3';
+const VER = 'v4';
 const SHELL = 'memo-shell-' + VER;
 const SHELL_FILES = [
   '/', '/static/style.css', '/static/app.js', '/static/icon.svg', '/static/icon-192.png', '/manifest.webmanifest',
