@@ -502,12 +502,27 @@ async function addFiles(files) {
     }
     upsert(m); renderList();
     toast('첨부했습니다');
-  } catch (e) { toast('첨부 실패: ' + e.message, 3500); }
+  } catch (e) { toast(`첨부 실패: ${e.message} [${[...files].map((f) => `${f.name} ${fmtSize(f.size)}`).join(', ')}]`, 6000); }
   finally { st.remove(); }
 }
-// 주의: 입력 칸을 비우면 FileList도 비워지므로 먼저 배열로 복사해서 넘김
-$('#fileIn').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; addFiles(f); };
-$('#camIn').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; addFiles(f); };
+// 안드로이드는 고른 파일을 '나중에 읽는 연결'로 넘기므로, 고르는 즉시 메모리로 읽어 둔 뒤 업로드
+async function pickedFiles(input) {
+  const list = [...input.files];
+  const out = [];
+  for (const f of list) {
+    try {
+      const buf = await f.arrayBuffer();
+      if (!buf.byteLength) { toast(`'${f.name}' 파일을 휴대폰에서 읽지 못했습니다 (0바이트)`, 4000); continue; }
+      out.push(new File([buf], f.name || `사진_${Date.now()}.jpg`, { type: f.type || 'application/octet-stream' }));
+    } catch (err) {
+      toast(`'${f.name}' 파일을 읽지 못했습니다: ${err.message}`, 4500);
+    }
+  }
+  input.value = '';
+  return out;
+}
+$('#fileIn').onchange = async (e) => addFiles(await pickedFiles(e.target));
+$('#camIn').onchange = async (e) => addFiles(await pickedFiles(e.target));
 
 /* 오프라인 보관: 휴대폰 캐시에 첨부파일 저장 */
 async function cacheFiles(atts) {

@@ -276,7 +276,7 @@ def access_log(res):
     # 진단용: 변경 요청과 오류만 기록 (내용은 기록하지 않음)
     if request.method not in ("GET", "HEAD") or res.status_code >= 400:
         size = request.content_length or 0
-        log(f"{request.method} {request.path} → {res.status_code} ({size // 1024}KB, {client_ip()})")
+        log(f"{request.method} {request.path} → {res.status_code} ({size:,}바이트, {client_ip()})")
     return res
 
 
@@ -545,6 +545,8 @@ def upload(memo_id):
         return jsonify(error="메모가 없습니다"), 404
     files = [fs for fs in request.files.getlist("file") if fs and fs.filename]
     if not files:
+        log(f"업로드 진단: Content-Type={request.content_type!r}, 길이={request.content_length}, "
+            f"파일칸={[(k, v.filename) for k, v in request.files.items(multi=True)]}, 일반칸={list(request.form.keys())}")
         return jsonify(error="받은 파일이 없습니다. 다시 첨부해 주세요"), 400
     saved = []
     for fs in files:
