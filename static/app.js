@@ -9,6 +9,7 @@ const S = {
   online: true, trash: false, trashMemos: [], loggedIn: false,
 };
 const PDFJS = '/static/vendor/pdfjs/';
+const APP_VER = 'v7'; // sw.js의 VER와 같이 올릴 것
 
 /* ------------------------------------------------------------ 공통 */
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -41,7 +42,7 @@ class ApiError extends Error {
 }
 
 async function api(path, opts = {}) {
-  const o = { method: opts.method || 'GET', headers: { 'X-Memo': '1' }, credentials: 'same-origin' };
+  const o = { method: opts.method || 'GET', headers: { 'X-Memo': '1', 'X-App-Ver': APP_VER }, credentials: 'same-origin' };
   if (opts.json !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(opts.json); }
   if (opts.body) o.body = opts.body;
   if (opts.keepalive) o.keepalive = true;
@@ -61,6 +62,7 @@ function upload(url, form, onProgress) {
     const x = new XMLHttpRequest();
     x.open('POST', url);
     x.setRequestHeader('X-Memo', '1');
+    x.setRequestHeader('X-App-Ver', APP_VER);
     x.upload.onprogress = (e) => e.lengthComputable && onProgress && onProgress(e.loaded / e.total);
     x.onload = () => {
       let d = null; try { d = JSON.parse(x.responseText); } catch (_) {}
@@ -527,7 +529,11 @@ async function shrinkImage(file) {
     const out = new File([blob], file.name.replace(/\.(png|webp|jpe?g)$/i, '') + '.jpg', { type: 'image/jpeg' });
     out.origSize = file.size;
     return out;
-  } catch (_) { return file; } // 줄이기에 실패하면 원본 그대로
+  } catch (err) { // 줄이기에 실패하면 원본 그대로
+    toast(`사진 줄이기 실패(${err && err.message || err}) - 원본으로 올립니다`, 5000);
+    file.shrinkError = String(err && err.message || err);
+    return file;
+  }
 }
 
 // 안드로이드는 고른 파일을 '나중에 읽는 연결'로 넘기므로, 고르는 즉시 메모리로 읽어 둔 뒤 업로드
@@ -942,6 +948,7 @@ $('#emptyTrash').onclick = async () => {
 
 /* ------------------------------------------------------------ 메뉴 */
 $('#menuBtn').onclick = () => {
+  $('[data-act="refresh"]').textContent = `🔄 새로고침 (앱 버전 ${APP_VER})`;
   $('[data-act="photo"]').textContent = `📷 사진 자동 줄이기: ${photoResizeOn() ? '켬 (약 1MB)' : '끔 (원본)'}`;
   document.querySelectorAll('.sheet-item').forEach((b) => {
     const needNet = ['cats', 'trash', 'backup', 'restore', 'pin', 'logout', 'connect'].includes(b.dataset.act);
@@ -1097,7 +1104,16 @@ document.addEventListener('keydown', (e) => {
 /* ------------------------------------------------------------ 시작 */
 async function start() {
   if ('serviceWorker' in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js').then((reg) => reg.update()).catch(() => {});
+    // 새 버전이 설치되면 한 번 자동 새로고침 (작성 중이면 다음에)
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloaded) return;
+      if (S.dirty || S.saving || !$('#voice').hidden) return toast('새 버전이 준비됐습니다. 앱을 다시 열면 적용됩니다', 4000);
+      reloaded = true;
+      location.reload();
+    });
   }
   try {
     const st = await api('/api/status');

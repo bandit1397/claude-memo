@@ -276,7 +276,7 @@ def access_log(res):
     # 진단용: 변경 요청과 오류만 기록 (내용은 기록하지 않음)
     if request.method not in ("GET", "HEAD") or res.status_code >= 400:
         size = request.content_length or 0
-        log(f"{request.method} {request.path} → {res.status_code} ({size:,}바이트, {client_ip()})")
+        log(f"{request.method} {request.path} → {res.status_code} ({size:,}바이트, {client_ip()}, 앱 {request.headers.get('X-App-Ver', '구버전')})")
     return res
 
 
